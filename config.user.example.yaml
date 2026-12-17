@@ -1,17 +1,22 @@
-# smart_encoder/config.user.example.yaml
-
 # User-specific configuration for Smart Encoder.
-# Please copy this file to 'config.user.yaml' and edit it for your environment.
-# 'config.user.yaml' is ignored by Git, so your local settings won't be committed.
+# Copy this file to `config.user.yaml` and adjust paths/profiles for your machine.
+# `config.user.yaml` is gitignored so local settings are never committed.
 
 paths:
-  # Path to the directory containing the ffmpeg and ffprobe executables.
-  # If left blank or commented out, the application will try to use the system's PATH.
-  # Example for Windows: 'C:/ffmpeg/bin'
-  # Example for Linux/macOS: '/usr/local/bin'
-  ffmpeg_dir: ''
+  # Directory containing ffmpeg, ffprobe, and optionally ab-av1 executables.
+  # Leave blank to resolve executables from system PATH.
+  # Example (Windows): "C:/ffmpeg/bin"
+  ffmpeg_dir: ""
 
-  # Path to the directory where updated modules are located.
-  # If you don't use this feature, you can leave it blank or comment it out.
-  # The application will simply skip the update check if this path is not defined.
-  module_update_dir: ''
+  # Directory where updated tool binaries are dropped for automatic copy on startup.
+  module_update_dir: ""
+
+# Optional profile overrides (merged onto profiles.yaml).
+# profiles:
+#   anime:
+#     preset: 5
+#     target_vmaf: 94
+#     lp: 2
+#   live:
+#     svtav1_params:
+#       film-grain: 6

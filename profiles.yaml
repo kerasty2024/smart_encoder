@@ -1,0 +1,80 @@
+# Encoding profiles shared between ab-av1 crf-search and FFmpeg.
+# Users can override any profile field inside config.user.yaml under `profiles:`.
+
+profiles:
+  default:
+    encoder: libsvtav1
+    preset: 5
+    pix_fmt: yuv420p10le
+    manual_crf: 26
+    max_crf: 51
+    target_vmaf: 95
+    target_xpsnr: 42
+    max_encoded_percent: 97
+    sample_every: "7m"
+    keyint_sec: 10
+    lp: 0
+    fps_mode: passthrough
+    svtav1_params:
+      tune: 0
+      enable-overlays: 1
+      scd: 1
+
+  anime:
+    encoder: libsvtav1
+    preset: 4
+    pix_fmt: yuv420p10le
+    manual_crf: 26
+    max_crf: 51
+    target_vmaf: 95
+    target_xpsnr: 42
+    max_encoded_percent: 97
+    sample_every: "7m"
+    keyint_sec: 10
+    lp: 0
+    fps_mode: passthrough
+    svtav1_params:
+      tune: 0
+      enable-overlays: 1
+      scd: 1
+      film-grain: 0
+      enable-variance-boost: 1
+      variance-boost-strength: 2
+
+  live:
+    encoder: libsvtav1
+    preset: 5
+    pix_fmt: yuv420p10le
+    manual_crf: 28
+    max_crf: 51
+    target_vmaf: 95
+    target_xpsnr: 42
+    max_encoded_percent: 97
+    sample_every: "7m"
+    keyint_sec: 10
+    lp: 0
+    fps_mode: passthrough
+    svtav1_params:
+      tune: 0
+      enable-overlays: 1
+      scd: 1
+      film-grain: 8
+      film-grain-denoise: 0
+      enable-variance-boost: 1
+      variance-boost-strength: 2
+
+  iphone_video:
+    encoder: libsvtav1
+    preset: 6
+    pix_fmt: yuv420p10le
+    video_bitrate_bps: 30000
+    audio_codec: libopus
+    audio_bitrate_bps: 50000
+    video_filter: "scale=-1:414"
+    fps: 20
+    output_dir_name: "converted_libsvtav1_vbitrate_30k_abitrate_50k"
+
+  iphone_audio:
+    audio_codec: libopus
+    audio_bitrate_bps: 50000
+    output_dir_name: "Encoded_libopus_50kbps"

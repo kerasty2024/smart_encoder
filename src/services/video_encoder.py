@@ -1,354 +1,224 @@
-"""
-This module defines the VideoEncoder, the primary service for high-quality,
-automated video encoding. It handles the main encoding logic, including stream
-selection, quality control, and error handling.
-"""
+"""Standard AV1 video encoding service aligned with `ab-av1` profile parameters."""
 
-import os
-import shlex
 import shutil
-import subprocess
-from datetime import datetime, timedelta
+from datetime import timedelta
 from fractions import Fraction
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any
 
 import yaml
 from loguru import logger
 
-# Import configuration constants for various settings.
-from ..config.common import (
-    COMMAND_TEXT,
-    JOB_STATUS_ENCODING_FFMPEG_STARTED,
-    JOB_STATUS_ERROR_PERMANENT,
-)
+from ..config.common import COMMAND_TEXT, JobStatus, get_error_dirs
 from ..config.video import (
     AUDIO_OPUS_CODECS,
-    COMPLETED_RAW_DIR,
-    ENCODERS as VIDEO_ENCODERS_CONFIG,
-    MANUAL_CRF,
-    MAX_CRF,
+    BITMAP_SUBTITLE_CODECS,
+    COMPLETED_RAW_DIR_NAME,
+    MP4_NATIVE_SUBTITLE_CODECS,
     OPUS_ENCODER,
-    SUBTITLE_MKV_CODECS,
-    TARGET_VMAF,
+    TEXT_SUBTITLE_CODECS,
     VIDEO_COMMENT_ENCODED,
-    VIDEO_OUT_DIR_ROOT,
+    VIDEO_OUT_DIR_NAME,
+    EncodingProfile,
+    get_profile,
 )
-
-# Import domain models, exceptions, and other services.
 from ..domain.exceptions import EncodingException, MP4MKVEncodeFailException
 from ..domain.media import MediaFile
-from ..services.preprocessing_service import PreVideoEncoder
-from ..utils.ffmpeg_utils import run_cmd
+from ..utils.ffmpeg_utils import build_svtav1_params, run_cmd
 from ..utils.format_utils import format_timedelta, formatted_size
+from ..utils.io_utils import format_cmd_for_log, format_crf, safe_int
 from .encoder_base import Encoder
+from .preprocessing_service import PreVideoEncoder
 
 
 class VideoEncoder(Encoder):
-    """
-    The main video encoding service for standard, high-quality encodes.
+    """High-quality AV1 encoder sharing exact profile parameters with `PreVideoEncoder`."""
 
-    This class orchestrates the standard video encoding pipeline. It collaborates
-    with the `PreVideoEncoder` to obtain optimal encoding settings (like CRF value
-    and stream selections) and then executes the final FFmpeg encoding command.
-
-    Key Features:
-    - Works with `PreVideoEncoder` for automated quality-based encoding, which
-      aims for a specific perceptual quality (VMAF) score.
-    - Handles complex stream mapping for video, audio, and subtitles, intelligently
-      deciding whether to copy or re-encode each stream.
-    - If encoding to an MP4 container fails (often due to incompatible subtitle
-      formats like PGS), it automatically retries by encoding to a more flexible
-      MKV container.
-    - If the final encoded file is larger than the original source, it intelligently
-      increases the CRF value (reducing quality slightly) and re-encodes to
-      ensure the output file is smaller.
-    """
-
-    # The pre_encoder is a required component for the VideoEncoder.
     pre_encoder: PreVideoEncoder
 
-    def __init__(self, media_file: MediaFile, args: Any):
-        """
-        Initializes the VideoEncoder instance.
+    def __init__(
+        self,
+        media_file: MediaFile,
+        args: Any,
+        profile: EncodingProfile | None = None,
+        project_dir: Path | None = None,
+    ):
+        resolved_project_dir = (project_dir or media_file.project_dir).resolve()
+        super().__init__(media_file, args, project_dir=resolved_project_dir)
 
-        Args:
-            media_file: The `MediaFile` object representing the source video to be encoded.
-            args: The command-line arguments passed to the application.
-        """
-        super().__init__(media_file, args)
+        profile_name = getattr(args, "profile", "default") if args else "default"
+        self.profile: EncodingProfile = profile or get_profile(profile_name)
 
-        # --- Configure paths specific to standard video encoding ---
         self.encoded_dir = (
-            VIDEO_OUT_DIR_ROOT / self.original_media_file.relative_dir
+            self.project_dir / VIDEO_OUT_DIR_NAME / self.original_media_file.relative_dir
         ).resolve()
-        # Default output is an MP4 file. This may be changed to MKV during the process.
         self.encoded_file = self.encoded_dir / f"{self.original_media_file.stem}.mp4"
         self.success_log_output_dir = self.encoded_dir
         self.encoded_raw_files_target_dir = (
-            COMPLETED_RAW_DIR / self.original_media_file.relative_dir
+            self.project_dir / COMPLETED_RAW_DIR_NAME / self.original_media_file.relative_dir
         ).resolve()
 
-        # --- Initialize the Pre-encoder and link its state manager ---
-        # The VideoEncoder relies on a PreVideoEncoder instance to get its settings.
         self.pre_encoder = PreVideoEncoder(
-            media_file, self.args.manual_mode, args=self.args
+            media_file,
+            manual_mode_flag=bool(getattr(args, "manual_mode", False)),
+            args=args,
+            profile=self.profile,
+            project_dir=self.project_dir,
         )
-        # The job state (EncodeInfo) is managed by the pre-encoder and shared here.
         self.encode_info = self.pre_encoder.encode_info_handler
 
-        # --- Initialize command parts for FFmpeg ---
-        self.video_map_cmd_part = ""
-        self.audio_map_cmd_part = ""
-        self.subtitle_map_cmd_part = ""
+    def _requires_mkv_container(self) -> bool:
+        """Select MKV directly when bitmap subtitles are present to avoid wasted MP4 retries."""
+        return any(
+            str(s.get("codec_name", "")).lower() in BITMAP_SUBTITLE_CODECS
+            for s in self.pre_encoder.output_subtitle_streams
+        )
 
-    def encode(self):
-        """
-        The main entry point for the video encoding process.
+    def _compute_keyint_frames(self) -> int:
+        """Convert profile keyframe interval in seconds to integer frames."""
+        fps = 24.0
+        if self.pre_encoder.output_video_streams:
+            avg_fps = str(self.pre_encoder.output_video_streams[0].get("avg_frame_rate", "0/0"))
+            if "/" in avg_fps:
+                try:
+                    frac = Fraction(avg_fps)
+                    if 1 <= frac <= 240:
+                        fps = float(frac)
+                except (ValueError, ZeroDivisionError):
+                    pass
+        return max(24, round(fps * max(1, self.profile.keyint_sec)))
 
-        This method retrieves settings determined by the pre-encoder, validates them,
-        and then triggers the FFmpeg encoding process by calling `_ffmpeg_encode_video`.
-        """
-        # 1. Retrieve the encoder and CRF value from the completed pre-encoding stage.
-        self.encoder_codec_name = self.encode_info.encoder
-        self.crf = self.encode_info.crf
+    def _effective_preset(self) -> int:
+        pre_data = self.encode_info.pre_encoder_data or {}
+        if getattr(self.args, "preset", None) is not None:
+            return int(self.args.preset)
+        if pre_data.get("preset") is not None:
+            return int(pre_data["preset"])
+        return self.profile.preset
 
-        if not self.encoder_codec_name or self.crf is None:
-            # This indicates a critical failure in the pre-encoding stage.
-            error_msg = f"Pre-encoder did not provide a valid encoder/CRF. Encoder: '{self.encoder_codec_name}', CRF: {self.crf}"
-            logger.error(error_msg)
-            self.failed_action("", error_msg, -1, is_retryable_error=False)
-            raise EncodingException(error_msg)
+    def _effective_svtav1_params(self) -> str:
+        lp_override = getattr(self.args, "lp", None)
+        if lp_override is not None:
+            return build_svtav1_params(self.profile, lp_override=int(lp_override))
+        pre_data = self.encode_info.pre_encoder_data or {}
+        if isinstance(pre_data.get("svtav1_params"), str) and pre_data["svtav1_params"]:
+            return pre_data["svtav1_params"]
+        return build_svtav1_params(self.profile)
 
-        # 2. Ensure stream selections are available from the pre-encoder.
-        # This is a safety check; if these are missing, something went wrong in the pre-encoding stage.
+    def _effective_pix_fmt(self) -> str:
+        pre_data = self.encode_info.pre_encoder_data or {}
+        return str(pre_data.get("pix_fmt") or self.profile.pix_fmt)
+
+    def encode(self) -> None:
+        self.encoder_codec_name = self.encode_info.encoder or self.profile.encoder
+        self.crf = self.encode_info.crf if self.encode_info.crf else self.profile.manual_crf
+
+        if not self.encoder_codec_name or self.crf is None or self.crf <= 0:
+            msg = f"Invalid encoder/CRF from pre-encoder: encoder='{self.encoder_codec_name}', crf={self.crf}"
+            self.failed_action("", msg, -1, is_retryable_error=False)
+            raise EncodingException(msg)
+
         if not (
             self.pre_encoder.output_video_streams
             or self.pre_encoder.output_audio_streams
             or self.pre_encoder.output_subtitle_streams
-        ) and not (
-            self.args
-            and getattr(self.args, "allow_no_audio", False)
-            and self.pre_encoder.output_video_streams
         ):
-            if self.encode_info.pre_encoder_data:
-                # Attempt to restore stream selections from the saved state file.
-                logger.debug(
-                    f"Restoring stream selections from pre_encoder_data for {self.original_media_file.filename} in VideoEncoder.encode."
-                )
-                self.pre_encoder.output_video_streams = (
-                    self.encode_info.pre_encoder_data.get("output_video_streams", [])
-                )
-                self.pre_encoder.output_audio_streams = (
-                    self.encode_info.pre_encoder_data.get("output_audio_streams", [])
-                )
-                self.pre_encoder.output_subtitle_streams = (
-                    self.encode_info.pre_encoder_data.get("output_subtitle_streams", [])
-                )
-                # Re-check after restoring. If still no streams, it's a failure.
-                if not (
-                    self.pre_encoder.output_video_streams
-                    or self.pre_encoder.output_audio_streams
-                    or self.pre_encoder.output_subtitle_streams
-                ) and not (
-                    self.args
-                    and getattr(self.args, "allow_no_audio", False)
-                    and self.pre_encoder.output_video_streams
-                ):
-                    error_msg = (
-                        f"No processable streams were selected or could be restored."
-                    )
-                    logger.error(error_msg)
-                    self.failed_action("", error_msg, -1, is_retryable_error=False)
-                    raise EncodingException(error_msg)
-            else:
-                error_msg = f"Pre-encoder data is missing, and no stream selections are available."
-                logger.error(error_msg)
-                self.failed_action("", error_msg, -1, is_retryable_error=False)
-                raise EncodingException(error_msg)
+            self.pre_encoder._restore_from_state()
 
-        # 3. Trigger the FFmpeg encoding process. The default target container is .mp4.
-        self.encoded_file = self.encoded_dir / f"{self.original_media_file.stem}.mp4"
-        try:
-            self._ffmpeg_encode_video()
-        except MP4MKVEncodeFailException as e:
-            # This specific exception is raised when both MP4 and MKV attempts fail.
-            # We just re-raise it to be handled by the pipeline.
-            raise
-        except EncodingException as e:
-            # Any other encoding exception is also passed up.
-            raise
+        if not (
+            self.pre_encoder.output_video_streams
+            or self.pre_encoder.output_audio_streams
+            or self.pre_encoder.output_subtitle_streams
+        ):
+            msg = "No processable streams selected or restored."
+            self.failed_action("", msg, -1, is_retryable_error=False)
+            raise EncodingException(msg)
 
-    def _check_and_handle_oversized(self, attempt=1) -> bool:
-        """
-        Checks if the encoded file is larger than the original. If so, it
-        intelligently increases the CRF value and triggers a re-encode.
-
-        This is a recursive-like process that attempts to shrink the file until it's
-        smaller than the original or until it hits a maximum CRF limit, ensuring
-        that the encoding process doesn't result in bloated files.
-
-        Args:
-            attempt: The current retry attempt number, used for logging.
-
-        Returns:
-            True if the file size is acceptable, False if the file remains oversized
-            after all attempts.
-        """
-        if not self.encoded_file.exists():
-            # This should not happen if encoding was successful, so it's a critical error.
-            logger.error(
-                f"_check_and_handle_oversized: Encoded file {self.encoded_file} does not exist."
-            )
-            self.no_error = False
-            self.encode_info.dump(
-                status=JOB_STATUS_ERROR_PERMANENT,
-                last_error_message="Encoded file missing for oversized check.",
-            )
-            return False
-
-        current_encoded_size = self.encoded_file.stat().st_size
-        # The main condition: if the new file is bigger than the old one.
-        if current_encoded_size > self.original_media_file.size:
-            logger.warning(
-                f"Attempt {attempt}: File is oversized. Original: {formatted_size(self.original_media_file.size)}, "
-                f"Encoded: {formatted_size(current_encoded_size)} ({current_encoded_size / self.original_media_file.size:.2%} of original), "
-                f"CRF: {self.crf}"
-            )
-            self.encoded_file.unlink(missing_ok=True)  # Delete the oversized file.
-
-            # If we've already hit the maximum allowed CRF, fail permanently.
-            if self.crf == MAX_CRF:
-                error_msg = f"Final attempt with max CRF ({MAX_CRF}) still resulted in an oversized file. Cannot reduce size further."
-                logger.error(error_msg)
-                self.no_error = False
-                self.move_to_oversized_error_dir()
-                self.encode_info.dump(
-                    status=JOB_STATUS_ERROR_PERMANENT,
-                    last_error_message=error_msg,
-                    crf=self.crf,
-                )
-                return False
-
-            # Intelligently increase CRF based on how much larger the file is.
-            # A bigger oversize ratio results in a larger CRF increment.
-            oversize_ratio = current_encoded_size / self.original_media_file.size
-            crf_increment = int(round(3 + (oversize_ratio - 1) * 10))
-            crf_increment = max(3, crf_increment)  # Ensure the increment is at least 3.
-            new_crf = (self.crf or MANUAL_CRF) + crf_increment
-
-            # Cap the new CRF at the absolute maximum.
-            if new_crf > MAX_CRF:
-                logger.warning(
-                    f"Calculated new CRF ({new_crf}) exceeds the absolute limit. "
-                    f"Capping at {MAX_CRF} for a final attempt."
-                )
-                new_crf = MAX_CRF
-
-            self.crf = new_crf
+        target_ext = ".mkv" if self._requires_mkv_container() else ".mp4"
+        if target_ext == ".mkv":
             logger.info(
-                f"Increased CRF to {self.crf} for {self.original_media_file.filename} (Oversized Attempt {attempt + 1})."
+                f"Bitmap subtitle detected in {self.original_media_file.filename}; targeting .mkv directly."
             )
+        self.encoded_file = self.encoded_dir / f"{self.original_media_file.stem}{target_ext}"
+        self._ffmpeg_encode_video()
 
-            # Update the state file with the new CRF and a note about the retry.
-            self.encode_info.dump(
-                crf=self.crf,
-                last_error_message=f"Oversized, retrying with CRF {self.crf} (Attempt {attempt+1})",
-            )
+    def _build_encode_command(self, output_path: Path) -> list[str]:
+        """Build argv list directly without string splitting or forced CFR `-r`."""
+        preset = self._effective_preset()
+        pix_fmt = self._effective_pix_fmt()
+        svt_params = self._effective_svtav1_params()
+        keyint_frames = self._compute_keyint_frames()
+        fps_mode = self.profile.fps_mode or "passthrough"
 
-            try:
-                # Trigger the re-encode with the new CRF.
-                logger.info(
-                    f"Retrying encoding for {self.original_media_file.filename} with new CRF {self.crf}."
-                )
-                self._ffmpeg_encode_video(
-                    update_log_comment_dict={
-                        "oversized_retry_attempt": attempt + 1,
-                        "new_crf_for_oversized": self.crf,
-                    },
-                    is_oversized_retry=True,
-                )
-                if self.no_error:
-                    # Recursively call this function to check the new file's size.
-                    return self._check_and_handle_oversized(attempt=attempt + 1)
-                else:
-                    logger.error(
-                        f"Re-encoding attempt {attempt+1} for oversized file failed (ffmpeg error)."
-                    )
-                    return False
-            except Exception as e:
-                logger.error(
-                    f"Exception during oversized re-encode attempt {attempt+1} for {self.original_media_file.filename}: {e}"
-                )
-                self.no_error = False
-                if (
-                    self.original_media_file.path.exists()
-                    and not self.current_error_output_path
-                ):
-                    self.move_to_oversized_error_dir()
-                self.encode_info.dump(
-                    status=JOB_STATUS_ERROR_PERMANENT,
-                    last_error_message=f"Exception in oversized retry: {e}",
-                    crf=self.crf,
-                )
-                return False
-        else:
-            # File size is acceptable, the check is successful.
-            logger.debug(
-                f"File {self.encoded_file.name} is not oversized. Size: {formatted_size(current_encoded_size)}."
-            )
-            return True
+        cmd: list[str] = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(self.original_media_file.path.resolve()),
+        ]
 
-    def move_to_oversized_error_dir(self):
-        """Moves the original file to a specific error directory for unfixably oversized files."""
-        oversized_error_dir = (
-            self.error_dir_base
-            / "oversized_unfixable"
-            / self.original_media_file.relative_dir
+        if self.pre_encoder.output_video_streams:
+            v_index = safe_int(self.pre_encoder.output_video_streams[0].get("index"), 0)
+            cmd.extend(["-map", f"0:{v_index}"])
+
+        cmd.extend(
+            [
+                "-c:v",
+                self.encoder_codec_name,
+                "-crf",
+                format_crf(self.crf or self.profile.manual_crf),
+                "-fps_mode",
+                fps_mode,
+            ]
         )
-        oversized_error_dir.mkdir(parents=True, exist_ok=True)
-        target_error_path = oversized_error_dir / self.original_media_file.filename
+        if "svtav1" in self.encoder_codec_name.lower():
+            cmd.extend(["-preset", str(preset), "-g", str(keyint_frames)])
+            if pix_fmt:
+                cmd.extend(["-pix_fmt", pix_fmt])
+            if svt_params:
+                cmd.extend(["-svtav1-params", svt_params])
+        elif pix_fmt:
+            cmd.extend(["-pix_fmt", pix_fmt])
 
-        if self.original_media_file.path.exists():
-            if self.original_media_file.path.resolve() != target_error_path.resolve():
-                try:
-                    shutil.move(
-                        str(self.original_media_file.path),
-                        str(target_error_path),
-                    )
-                    self.current_error_output_path = target_error_path
-                    logger.info(
-                        f"Moved unfixably oversized original file to {self.current_error_output_path}"
-                    )
-                except Exception as move_e:
-                    logger.error(
-                        f"Could not move unfixably oversized original file {self.original_media_file.filename}: {move_e}"
-                    )
-        else:
-            logger.warning(
-                f"Original file {self.original_media_file.filename} not found for move_to_oversized_error_dir."
-            )
-            self.current_error_output_path = target_error_path
+        for audio_idx, audio_stream in enumerate(self.pre_encoder.output_audio_streams):
+            a_index = safe_int(audio_stream.get("index"), 0)
+            input_codec = str(audio_stream.get("codec_name", "")).lower()
+            channels = safe_int(audio_stream.get("channels"), 2)
+            cmd.extend(["-map", f"0:{a_index}"])
+            if input_codec in AUDIO_OPUS_CODECS and channels <= 2:
+                orig_br = safe_int(audio_stream.get("bit_rate"), 0)
+                target_br = min(orig_br, 500_000) if orig_br > 0 else 250_000
+                cmd.extend([f"-c:a:{audio_idx}", OPUS_ENCODER, f"-b:a:{audio_idx}", str(target_br)])
+            else:
+                cmd.extend([f"-c:a:{audio_idx}", "copy"])
 
-    def _set_metadata_comment(self, update_dic: Optional[dict] = None):
-        """
-        Generates the detailed metadata comment for the encoded video file.
+        is_mkv_target = self.encoded_file.suffix.lower() == ".mkv"
+        for sub_idx, sub_stream in enumerate(self.pre_encoder.output_subtitle_streams):
+            s_index = safe_int(sub_stream.get("index"), 0)
+            input_sub = str(sub_stream.get("codec_name", "")).lower()
+            cmd.extend(["-map", f"0:{s_index}"])
+            if is_mkv_target or input_sub in MP4_NATIVE_SUBTITLE_CODECS:
+                cmd.extend([f"-c:s:{sub_idx}", "copy"])
+            elif input_sub in TEXT_SUBTITLE_CODECS:
+                cmd.extend([f"-c:s:{sub_idx}", "mov_text"])
+            else:
+                cmd.extend([f"-c:s:{sub_idx}", "mov_text"])
 
-        This comment is embedded in the output file and contains useful information
-        for identifying the file and its encoding parameters, which helps prevent
-        re-encoding and aids in debugging.
+        cmd.extend(["-metadata", f"comment={self.encoded_comment_text}", str(output_path.resolve())])
+        self.encode_cmd_list = cmd
+        return cmd
 
-        Args:
-            update_dic: An optional dictionary to add or overwrite fields in the comment.
-        """
-        comment_data = {
+    def _set_metadata_comment(self, update_dic: dict[str, Any] | None = None) -> None:
+        comment_data: dict[str, Any] = {
             "comment_tag": VIDEO_COMMENT_ENCODED,
+            "profile": self.profile.name,
             "encoder_options": {
                 "codec": self.encoder_codec_name or "N/A",
                 "crf": self.crf if self.crf is not None else "N/A",
-                "target_vmaf": TARGET_VMAF,
-                "pre_encode_manual_mode": self.pre_encoder.is_manual_mode
-                if self.pre_encoder
-                else "N/A",
+                "preset": self._effective_preset(),
+                "pix_fmt": self._effective_pix_fmt(),
+                "target_vmaf": self.profile.target_vmaf,
+                "pre_encode_manual_mode": self.pre_encoder.is_manual_mode,
             },
             "source_file_info": {
                 "name": self.original_media_file.path.name,
@@ -357,383 +227,195 @@ class VideoEncoder(Encoder):
                 "md5": self.original_media_file.md5,
                 "sha256": self.original_media_file.sha256,
             },
-            "encoding_software_config": {
-                "configured_encoders": list(VIDEO_ENCODERS_CONFIG)
-            },
         }
         if update_dic:
-            comment_data.setdefault("process_notes", {}).update(update_dic)
+            comment_data["process_notes"] = dict(update_dic)
+        self.encoded_comment_text = yaml.safe_dump(
+            comment_data,
+            default_flow_style=True,
+            sort_keys=False,
+            allow_unicode=True,
+            width=99999,
+        ).strip()
 
-        # Convert the dictionary to a compact, single-line YAML string.
-        self.encoded_comment_text = (
-            yaml.dump(
-                comment_data,
-                default_flow_style=True,
-                sort_keys=False,
-                allow_unicode=True,
-                width=99999,
-            )
-            .strip()
-            .replace('"', '\\"')
-        )
-
-    def _ffmpeg_encode_video(
+    def _run_encode_attempt(
         self,
-        update_log_comment_dict: Optional[dict] = None,
-        is_oversized_retry: bool = False,
+        staging_path: Path,
+        update_log_comment_dict: dict[str, Any] | None = None,
     ):
-        """
-        The core FFmpeg execution logic.
-
-        This method builds the complete FFmpeg command, runs it, and handles the
-        MP4-to-MKV fallback logic if the initial encode fails.
-        """
-        # 1. Build all parts of the FFmpeg command based on the selected streams and settings.
-        self._build_ffmpeg_stream_maps()
         self._set_metadata_comment(update_log_comment_dict)
-        self._build_encode_command()
-
-        # 2. Update job status to 'encoding' and run the command.
-        try:
-            cmd_str_for_info = (
-                subprocess.list2cmdline(self.encode_cmd_list)
-                if os.name == "nt"
-                else " ".join(shlex.quote(s) for s in self.encode_cmd_list)
-            )
-        except Exception:
-            cmd_str_for_info = " ".join(map(str, self.encode_cmd_list))
-
+        cmd_list = self._build_encode_command(staging_path)
+        cmd_str = format_cmd_for_log(cmd_list)
         self.encode_info.dump(
-            status=JOB_STATUS_ENCODING_FFMPEG_STARTED,
-            ffmpeg_command=cmd_str_for_info,
+            status=JobStatus.ENCODING_FFMPEG_STARTED,
+            ffmpeg_command=cmd_str,
             temp_output_path=str(self.encoded_file),
             encoder=self.encoder_codec_name,
             crf=self.crf,
         )
-
-        show_cmd_output = __debug__
-        cmd_log_file_path_val = self.encoded_dir / COMMAND_TEXT
-        res = run_cmd(
-            self.encode_cmd_list,
+        return run_cmd(
+            cmd_list,
             src_file_for_log=self.original_media_file.path,
             error_log_dir_for_run_cmd=self.error_dir_base,
-            show_cmd=show_cmd_output,
-            cmd_log_file_path=cmd_log_file_path_val,
+            show_cmd=__debug__,
+            cmd_log_file_path=self.encoded_dir / COMMAND_TEXT,
         )
 
-        # 3. Process the result of the FFmpeg command.
-        if res and res.returncode == 0:
-            # --- Success Case ---
-            logger.debug(
-                f"Initial FFmpeg command successful for {self.encoded_file.name}."
-            )
-            self.no_error = True
-            if self.keep_mtime and self.encoded_file.exists():
-                try:
-                    os.utime(
-                        self.encoded_file,
-                        times=(
-                            datetime.now().timestamp(),
-                            self.original_media_file.path.stat().st_mtime,
-                        ),
-                    )
-                except Exception as utime_err:
-                    logger.warning(
-                        f"Could not set mtime for {self.encoded_file.name}: {utime_err}"
-                    )
+    def _ffmpeg_encode_video(
+        self,
+        update_log_comment_dict: dict[str, Any] | None = None,
+        is_oversized_retry: bool = False,
+    ) -> None:
+        staging_path = self._staging_path_for(self.encoded_file)
+        staging_path.unlink(missing_ok=True)
+        res = self._run_encode_attempt(staging_path, update_log_comment_dict)
 
-            if self.encoded_file.exists():
-                # After a successful encode, check if the file is oversized.
-                if not is_oversized_retry:
-                    self._check_and_handle_oversized()
+        if res and res.returncode == 0 and staging_path.is_file():
+            if not is_oversized_retry:
+                self._check_and_handle_oversized(staging_path)
             else:
-                error_msg = f"FFmpeg reported success but the output file is missing."
-                logger.error(error_msg)
-                self.failed_action(
-                    res.stdout,
-                    f"{res.stderr}\n{error_msg}",
-                    res.returncode,
-                    is_retryable_error=True,
+                ok, reason = self._finalize_encoded_output(
+                    staging_path, self.encoded_file, require_video=True
                 )
-                raise EncodingException(error_msg)
+                if not ok:
+                    self.failed_action(res.stdout, reason, -1, is_retryable_error=True)
+                    raise EncodingException(reason)
+            return
 
-        elif self.encoded_file.suffix.lower() == ".mp4" and not is_oversized_retry:
-            # --- MP4 Failure, MKV Retry Case ---
+        if self.encoded_file.suffix.lower() == ".mp4" and not is_oversized_retry:
             logger.warning(
-                f"MP4 encoding failed for {self.original_media_file.path.name}. RC: {res.returncode if res else 'N/A'}. This can happen with certain subtitle types. Retrying with a more flexible .mkv container."
+                f"MP4 encode failed for {self.original_media_file.filename} (rc={res.returncode if res else 'N/A'}); retrying with .mkv."
             )
-            logger.debug(f"MP4 fail Stderr: {res.stderr if res else 'N/A'}")
-            if self.encoded_file.exists():
-                self.encoded_file.unlink(missing_ok=True)
-
-            # Switch the target file to MKV and rebuild the command.
+            staging_path.unlink(missing_ok=True)
             self.encoded_file = self.encoded_file.with_suffix(".mkv")
-            self._build_ffmpeg_stream_maps()
-            self._set_metadata_comment(update_log_comment_dict)
-            self._build_encode_command()
+            mkv_staging = self._staging_path_for(self.encoded_file)
+            mkv_staging.unlink(missing_ok=True)
+            res_mkv = self._run_encode_attempt(mkv_staging, update_log_comment_dict)
 
-            try:
-                cmd_str_for_info_mkv = (
-                    subprocess.list2cmdline(self.encode_cmd_list)
-                    if os.name == "nt"
-                    else " ".join(shlex.quote(s) for s in self.encode_cmd_list)
-                )
-            except Exception:
-                cmd_str_for_info_mkv = " ".join(map(str, self.encode_cmd_list))
+            if res_mkv and res_mkv.returncode == 0 and mkv_staging.is_file():
+                self._check_and_handle_oversized(mkv_staging)
+                return
 
-            self.encode_info.dump(
-                status=JOB_STATUS_ENCODING_FFMPEG_STARTED,
-                ffmpeg_command=cmd_str_for_info_mkv,
-                temp_output_path=str(self.encoded_file),
-                last_error_message="MP4 failed, retrying MKV.",
-            )
-            logger.info(f"Retrying with MKV container: {self.encoded_file.name}")
-            res_mkv = run_cmd(
-                self.encode_cmd_list,
-                src_file_for_log=self.original_media_file.path,
-                error_log_dir_for_run_cmd=self.error_dir_base,
-                show_cmd=show_cmd_output,
-                cmd_log_file_path=cmd_log_file_path_val,
-            )
-
-            if res_mkv and res_mkv.returncode == 0:
-                # MKV retry was successful.
-                logger.debug(f"MKV encoding successful for {self.encoded_file.name}.")
-                self.no_error = True
-                if self.keep_mtime and self.encoded_file.exists():
-                    try:
-                        os.utime(
-                            self.encoded_file,
-                            (
-                                datetime.now().timestamp(),
-                                self.original_media_file.path.stat().st_mtime,
-                            ),
-                        )
-                    except Exception as utime_err:
-                        logger.warning(
-                            f"Could not set mtime for MKV {self.encoded_file.name}: {utime_err}"
-                        )
-
-                if self.encoded_file.exists():
-                    self._check_and_handle_oversized()  # Also check if the MKV is oversized.
-                else:
-                    error_msg_mkv = (
-                        f"MKV FFmpeg reported success but the output file is missing."
-                    )
-                    logger.error(error_msg_mkv)
-                    self.failed_action(
-                        res_mkv.stdout,
-                        f"{res_mkv.stderr}\n{error_msg_mkv}",
-                        res_mkv.returncode,
-                        is_retryable_error=True,
-                    )
-                    raise EncodingException(error_msg_mkv)
-            else:
-                # Both MP4 and MKV failed. This is a hard failure.
-                logger.error(
-                    f"MKV encoding also failed for {self.original_media_file.path.name}."
-                )
-                if self.encoded_file.exists():
-                    self.encoded_file.unlink(missing_ok=True)
-                self.failed_action(
-                    res_mkv.stdout if res_mkv else (res.stdout if res else ""),
-                    res_mkv.stderr if res_mkv else (res.stderr if res else ""),
-                    res_mkv.returncode if res_mkv else (res.returncode if res else -1),
-                    is_retryable_error=True,
-                )
-                raise MP4MKVEncodeFailException(
-                    f"Both MP4 and MKV encoding attempts failed for {self.original_media_file.path.name}"
-                )
-        else:
-            # --- General Failure Case ---
-            error_details = f"ffmpeg command failed for {self.encoded_file.name}. RC: {res.returncode if res else 'N/A'}"
-            if is_oversized_retry:
-                error_details += " (during an oversized re-encode attempt)"
-            logger.error(error_details)
-
-            if self.encoded_file.exists():
-                self.encoded_file.unlink(missing_ok=True)  # Clean up partial file.
-
+            mkv_staging.unlink(missing_ok=True)
             self.failed_action(
-                res.stdout if res else "",
-                res.stderr if res else "",
-                res.returncode if res else -1,
+                res_mkv.stdout if res_mkv else (res.stdout if res else ""),
+                res_mkv.stderr if res_mkv else (res.stderr if res else ""),
+                res_mkv.returncode if res_mkv else (res.returncode if res else -1),
                 is_retryable_error=True,
             )
-            raise EncodingException(error_details)
-
-    def _build_ffmpeg_stream_maps(self):
-        """
-        Builds the complex `-map` and `-c` parts of the FFmpeg command.
-
-        This method iterates through the video, audio, and subtitle streams that were
-        selected by the pre-encoder and constructs the appropriate command-line flags
-        to either copy them directly (`-c copy`) or re-encode them with a specific codec.
-        This is one of the most critical parts of the encoding logic.
-        """
-        # --- Build Video Map ---
-        _video_map_cmd = ""
-        max_fps = 240
-        if not self.pre_encoder.output_video_streams:
-            logger.warning(
-                f"No video streams selected for encoding {self.original_media_file.filename}."
+            raise MP4MKVEncodeFailException(
+                f"Both MP4 and MKV encoding attempts failed for {self.original_media_file.filename}"
             )
-        else:
-            # We currently only process the first selected video stream.
-            video_stream = self.pre_encoder.output_video_streams[0]
-            fps_str = "24"  # Default FPS if parsing fails.
-            if (
-                "avg_frame_rate" in video_stream
-                and video_stream["avg_frame_rate"] != "0/0"
-            ):
-                try:
-                    # Use Fraction for precise FPS handling.
-                    fps_fraction = Fraction(str(video_stream.get("avg_frame_rate")))
-                    if fps_fraction > 0 and fps_fraction <= max_fps:
-                        fps_str = str(
-                            float(fps_fraction)
-                        )  # Convert to float string for command.
-                except (ZeroDivisionError, ValueError) as e:
-                    logger.warning(
-                        f"Error parsing avg_frame_rate '{video_stream.get('avg_frame_rate')}'. Using default FPS."
-                    )
-            stream_index = int(video_stream.get("index", 0))
-            _video_map_cmd += f'-map 0:{stream_index} -r "{fps_str}" '
-        self.video_map_cmd_part = _video_map_cmd.strip()
 
-        # --- Build Audio Map ---
-        _audio_map_cmd = ""
-        audio_output_idx = 0
-        if not self.pre_encoder.output_audio_streams:
-            logger.debug(
-                f"No audio streams selected for {self.original_media_file.filename}."
-            )
-        else:
-            for audio_stream in self.pre_encoder.output_audio_streams:
-                stream_index = int(audio_stream.get("index", 0))
-                input_codec_name = audio_stream.get("codec_name", "").lower()
-                acodec_name = (
-                    "copy"  # Default action: copy the stream without re-encoding.
-                )
-                abitrate_cmd = ""
-                # If the audio codec is inefficient (e.g., PCM, FLAC), re-encode it to the efficient Opus codec.
-                if (
-                    input_codec_name in AUDIO_OPUS_CODECS
-                    and audio_stream.get("channels", 2) <= 2
-                ):
-                    acodec_name = OPUS_ENCODER
-                    # Determine target bitrate for Opus based on original bitrate.
-                    original_bitrate = int(audio_stream.get("bit_rate", 0))
-                    target_opus_bitrate = (
-                        min(original_bitrate, 500 * 1000)
-                        if original_bitrate > 0
-                        else 250 * 1000
-                    )
-                    abitrate_cmd = f"-b:a:{audio_output_idx} {target_opus_bitrate} "
-                _audio_map_cmd += f"-map 0:{stream_index} -c:a:{audio_output_idx} {acodec_name} {abitrate_cmd}"
-                audio_output_idx += 1
-        self.audio_map_cmd_part = _audio_map_cmd.strip()
-
-        # --- Build Subtitle Map ---
-        _subtitle_map_cmd = ""
-        subtitle_output_idx = 0
-        if not self.pre_encoder.output_subtitle_streams:
-            logger.debug(
-                f"No subtitle streams selected for {self.original_media_file.filename}."
-            )
-        else:
-            for subtitle_stream in self.pre_encoder.output_subtitle_streams:
-                stream_index = int(subtitle_stream.get("index", 0))
-                input_subtitle_codec = subtitle_stream.get("codec_name", "").lower()
-                is_mkv_target = self.encoded_file.suffix.lower() == ".mkv"
-
-                # Logic to decide if subtitles should be copied or converted.
-                if is_mkv_target:
-                    # MKV is very flexible; copy most subtitle types.
-                    scodec_name = "copy"
-                else:  # MP4 Target
-                    # MP4 is less flexible. Text-based subtitles are preferred.
-                    if input_subtitle_codec in ["mov_text", "tx3g"]:
-                        scodec_name = "copy"
-                    elif input_subtitle_codec in [
-                        "subrip",
-                        "srt",
-                        "ass",
-                        "ssa",
-                        "webvtt",
-                    ]:
-                        # Convert common text formats to the MP4-native mov_text.
-                        scodec_name = "mov_text"
-                    else:
-                        # For bitmap subtitles (PGS, VobSub), attempt conversion.
-                        # This will likely fail for MP4, triggering the MKV retry logic.
-                        logger.debug(
-                            f"Attempting to convert bitmap subtitle '{input_subtitle_codec}' to mov_text for MP4. This is expected to fail and trigger an MKV retry."
-                        )
-                        scodec_name = "mov_text"
-                _subtitle_map_cmd += (
-                    f"-map 0:{stream_index} -c:s:{subtitle_output_idx} {scodec_name} "
-                )
-                subtitle_output_idx += 1
-        self.subtitle_map_cmd_part = _subtitle_map_cmd.strip()
-
-    def _build_encode_command(self):
-        """Builds the final FFmpeg command list from all its constituent parts."""
-        input_path_str = str(self.original_media_file.path.resolve())
-        output_path_str = str(self.encoded_file.resolve())
-
-        # Start with the basic ffmpeg command.
-        cmd_list = ["ffmpeg", "-y", "-i", input_path_str]
-        # Add video encoding options.
-        cmd_list.extend(["-c:v", self.encoder_codec_name, "-crf", str(self.crf)])
-        # Add the stream mapping parts we built earlier.
-        if self.video_map_cmd_part:
-            cmd_list.extend(shlex.split(self.video_map_cmd_part))
-        cmd_list.extend(["-metadata", f"comment={self.encoded_comment_text}"])
-        if self.audio_map_cmd_part:
-            cmd_list.extend(shlex.split(self.audio_map_cmd_part))
-        if self.subtitle_map_cmd_part:
-            cmd_list.extend(shlex.split(self.subtitle_map_cmd_part))
-        # Add the final output path.
-        cmd_list.append(output_path_str)
-        self.encode_cmd_list = cmd_list
-
-        display_cmd = (
-            subprocess.list2cmdline(self.encode_cmd_list)
-            if os.name == "nt"
-            else " ".join(shlex.quote(s) for s in self.encode_cmd_list)
+        staging_path.unlink(missing_ok=True)
+        self.failed_action(
+            res.stdout if res else "",
+            res.stderr if res else "",
+            res.returncode if res else -1,
+            is_retryable_error=True,
         )
-        logger.debug(
-            f"Built ffmpeg command for {self.original_media_file.filename}:\n{display_cmd}"
+        raise EncodingException(f"ffmpeg encode failed for {self.encoded_file.name}")
+
+    def _check_and_handle_oversized(self, staging_path: Path, attempt: int = 1) -> bool:
+        """Retry with higher CRF while staging output exceeds source size, then finalize atomically."""
+        if not staging_path.is_file():
+            self.no_error = False
+            self.encode_info.dump(
+                status=JobStatus.ERROR_PERMANENT,
+                last_error_message="Staging output missing for oversized check.",
+            )
+            return False
+
+        current_size = staging_path.stat().st_size
+        if current_size <= self.original_media_file.size:
+            ok, reason = self._finalize_encoded_output(
+                staging_path, self.encoded_file, require_video=True
+            )
+            if not ok:
+                self.failed_action("", reason, -1, is_retryable_error=True)
+                raise EncodingException(reason)
+            self.no_error = True
+            return True
+
+        logger.warning(
+            f"Attempt {attempt}: oversized output ({formatted_size(current_size)} > "
+            f"{formatted_size(self.original_media_file.size)}) at CRF {format_crf(self.crf or self.profile.manual_crf)}."
         )
+        staging_path.unlink(missing_ok=True)
+
+        current_crf = float(self.crf if self.crf is not None else self.profile.manual_crf)
+        max_crf = float(self.profile.max_crf)
+        if current_crf >= max_crf:
+            error_msg = f"Max CRF ({format_crf(max_crf)}) still exceeded original file size."
+            self.no_error = False
+            self.move_to_oversized_error_dir()
+            self.encode_info.dump(
+                status=JobStatus.ERROR_PERMANENT,
+                last_error_message=error_msg,
+                crf=current_crf,
+            )
+            return False
+
+        oversize_ratio = current_size / max(1, self.original_media_file.size)
+        increment = max(3.0, float(round(3 + (oversize_ratio - 1) * 10)))
+        self.crf = min(max_crf, current_crf + increment)
+        self.encode_info.dump(
+            crf=self.crf,
+            last_error_message=f"Oversized; retrying at CRF {format_crf(self.crf)} (attempt {attempt + 1})",
+        )
+
+        self._ffmpeg_encode_video(
+            update_log_comment_dict={
+                "oversized_retry_attempt": attempt + 1,
+                "new_crf_for_oversized": self.crf,
+            },
+            is_oversized_retry=True,
+        )
+        if self.no_error:
+            return self._check_and_handle_oversized(
+                self._staging_path_for(self.encoded_file),
+                attempt=attempt + 1,
+            )
+        return False
+
+    def move_to_oversized_error_dir(self) -> None:
+        oversized_dir = (
+            get_error_dirs(self.project_dir).oversized / self.original_media_file.relative_dir
+        )
+        oversized_dir.mkdir(parents=True, exist_ok=True)
+        target_path = oversized_dir / self.original_media_file.filename
+        if self.original_media_file.path.exists() and self.original_media_file.path.resolve() != target_path.resolve():
+            try:
+                shutil.move(str(self.original_media_file.path), str(target_path))
+                self.current_error_output_path = target_path
+            except OSError as exc:
+                logger.error(f"Could not move oversized original file {target_path}: {exc}")
 
     def write_success_log(
-        self, log_date_in_filename=True, update_dic: Optional[dict] = None
-    ):
-        """
-        Overrides the base `write_success_log` to add video-specific information
-        from the pre-encoding stage, such as VMAF target and CRF search time.
-        """
-        pre_encoder_data = self.encode_info.pre_encoder_data or {}
-        crf_seconds = pre_encoder_data.get("crf_checking_time_seconds")
-        video_specific_log_data = {
+        self,
+        log_date_in_filename: bool = True,
+        update_dic: dict[str, Any] | None = None,
+    ) -> None:
+        pre_data = self.encode_info.pre_encoder_data or {}
+        crf_seconds = pre_data.get("crf_checking_time_seconds")
+        best_ratio = pre_data.get("best_ratio")
+        video_meta: dict[str, Any] = {
             "pre_encode_info": {
-                "is_manual_mode": pre_encoder_data.get("is_manual_mode", "N/A"),
-                "estimated_size_ratio_percent": round(
-                    pre_encoder_data.get("best_ratio", 0) * 100, 2
-                )
-                if pre_encoder_data.get("best_ratio") is not None
-                else None,
-                "crf_checking_time_formatted": format_timedelta(
-                    timedelta(seconds=crf_seconds if crf_seconds is not None else 0)
+                "profile": pre_data.get("profile_name", self.profile.name),
+                "is_manual_mode": pre_data.get("is_manual_mode", "N/A"),
+                "preset": self._effective_preset(),
+                "pix_fmt": self._effective_pix_fmt(),
+                "estimated_size_ratio_percent": (
+                    round(float(best_ratio) * 100, 2) if best_ratio is not None else None
                 ),
-                "target_vmaf_for_pre_encode": TARGET_VMAF,
-            },
+                "crf_checking_time_formatted": format_timedelta(
+                    timedelta(seconds=float(crf_seconds) if crf_seconds is not None else 0.0)
+                ),
+                "metric_name": pre_data.get("metric_name", "vmaf"),
+                "metric_score": pre_data.get("metric_score"),
+                "target_vmaf_for_pre_encode": self.profile.target_vmaf,
+            }
         }
         if update_dic:
-            video_specific_log_data.update(update_dic)
-        # Call the parent method with the additional video-specific data.
-        super().write_success_log(
-            log_date_in_filename=log_date_in_filename,
-            update_dic=video_specific_log_data,
-        )
+            video_meta.update(update_dic)
+        super().write_success_log(log_date_in_filename=log_date_in_filename, update_dic=video_meta)

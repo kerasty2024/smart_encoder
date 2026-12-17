@@ -9,6 +9,8 @@ scripts/
 lunch_project_structure_printer.cmd
 project_analysis_report.txt
 config.user.yaml
+.venv/
+**cache**/**
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -184,3 +186,20 @@ cython_debug/
 
 # PyPI configuration file
 .pypirc
+
+# Personal info, secrets, and local agent settings
+.agents/
+.claude/
+.cursor/
+.gemini/
+.codex/
+.antigravity/
+.env.*
+*.env
+.auth/
+secrets/
+*.pem
+*.key
+*.key.json
+credentials*.json
+token*.json
