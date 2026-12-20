@@ -315,23 +315,23 @@ class ProcessAudioFiles(ProcessFiles):
 
 
 def cleanup_empty_error_dirs(base_path: Path) -> None:
-    """Remove error subdirectories that no longer hold any media files."""
+    """Remove empty error subdirectories while preserving error logs and media files."""
     error_dir = base_path.resolve() / ERROR_DIR_NAME
     if not error_dir.is_dir():
         return
 
-    media_exts = _base_extensions(VIDEO_EXTENSIONS + AUDIO_EXTENSIONS)
-    for sub_dir in [d for d in error_dir.iterdir() if d.is_dir()]:
-        has_media = any(
-            entry.is_file() and _matches_media_extension(entry, media_exts)
-            for entry in sub_dir.rglob("*")
-        )
-        if not has_media:
-            try:
-                shutil.rmtree(sub_dir)
+    candidates = sorted(
+        (entry for entry in error_dir.rglob("*") if entry.is_dir()),
+        key=lambda p: len(p.parts),
+        reverse=True,
+    )
+    for sub_dir in candidates:
+        try:
+            if not any(sub_dir.iterdir()):
+                sub_dir.rmdir()
                 logger.info(f"Removed empty error directory: {sub_dir}")
-            except OSError as exc:
-                logger.error(f"Failed removing error directory {sub_dir}: {exc}")
+        except OSError as exc:
+            logger.error(f"Failed removing error directory {sub_dir}: {exc}")
 
     try:
         if not any(error_dir.iterdir()):

@@ -31,6 +31,14 @@ from .encoder_base import Encoder
 from .preprocessing_service import PreVideoEncoder
 
 
+def _is_unrecoverable_input_error(stderr: str) -> bool:
+    """Return True when FFmpeg hit EOF with zero decodable stream packets."""
+    lower = stderr.lower()
+    if "cannot determine format of input" in lower and "after eof" in lower:
+        return True
+    return "could not open encoder before eof" in lower and "received no packets" in lower
+
+
 class VideoEncoder(Encoder):
     """High-quality AV1 encoder sharing exact profile parameters with `PreVideoEncoder`."""
 
@@ -282,7 +290,11 @@ class VideoEncoder(Encoder):
                     raise EncodingException(reason)
             return
 
-        if self.encoded_file.suffix.lower() == ".mp4" and not is_oversized_retry:
+        if (
+            self.encoded_file.suffix.lower() == ".mp4"
+            and not is_oversized_retry
+            and not (res and _is_unrecoverable_input_error(res.stderr or ""))
+        ):
             logger.warning(
                 f"MP4 encode failed for {self.original_media_file.filename} (rc={res.returncode if res else 'N/A'}); retrying with .mkv."
             )
@@ -297,22 +309,24 @@ class VideoEncoder(Encoder):
                 return
 
             mkv_staging.unlink(missing_ok=True)
+            err_stderr = res_mkv.stderr if res_mkv else (res.stderr if res else "")
             self.failed_action(
                 res_mkv.stdout if res_mkv else (res.stdout if res else ""),
-                res_mkv.stderr if res_mkv else (res.stderr if res else ""),
+                err_stderr,
                 res_mkv.returncode if res_mkv else (res.returncode if res else -1),
-                is_retryable_error=True,
+                is_retryable_error=not _is_unrecoverable_input_error(err_stderr),
             )
             raise MP4MKVEncodeFailException(
                 f"Both MP4 and MKV encoding attempts failed for {self.original_media_file.filename}"
             )
 
         staging_path.unlink(missing_ok=True)
+        err_stderr = res.stderr if res else ""
         self.failed_action(
             res.stdout if res else "",
-            res.stderr if res else "",
+            err_stderr,
             res.returncode if res else -1,
-            is_retryable_error=True,
+            is_retryable_error=not _is_unrecoverable_input_error(err_stderr),
         )
         raise EncodingException(f"ffmpeg encode failed for {self.encoded_file.name}")
 

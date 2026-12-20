@@ -195,3 +195,186 @@ def test_phone_and_audio_encoders_use_bps_and_staging(tmp_path: Path) -> None:
 
     assert audio_enc.encoded_file.is_file()
     assert not audio_enc._staging_path_for(audio_enc.encoded_file).exists()
+
+
+def test_audio_encoder_retries_with_pan_on_channel_rematrix_reinit_error(tmp_path: Path) -> None:
+    args = SimpleNamespace(move_raw_file=False, keep_mtime=False)
+    stereo_media = _make_fake_media(
+        tmp_path,
+        filename="book_stereo.m4b",
+        audio_streams=[{"index": 0, "codec_name": "aac", "channels": 2, "sample_rate": "22050"}],
+    )
+    stereo_enc = AudioEncoder(stereo_media, target_bit_rate=50_000, args=args, project_dir=tmp_path)  # type: ignore[arg-type]
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd_list, **_kwargs):
+        seen_cmds.append(cmd_list)
+        if len(seen_cmds) == 1:
+            return subprocess.CompletedProcess(
+                args=cmd_list,
+                returncode=4294967274,
+                stdout="",
+                stderr=(
+                    "[auto_aresample_0 @ 0x1] [SWR @ 0x2] Rematrix is needed between 45 channels "
+                    "and stereo but there is not enough information to do it\n"
+                    "[af#0:0 @ 0x3] Error reinitializing filters!\n"
+                    "[af#0:0 @ 0x3] Terminating thread with return code -22 (Invalid argument)\n"
+                ),
+            )
+        Path(cmd_list[-1]).write_bytes(b"opus")
+        return subprocess.CompletedProcess(args=cmd_list, returncode=0, stdout="", stderr="")
+
+    with (
+        patch("src.services.audio_encoder.run_cmd", side_effect=fake_run),
+        patch("src.services.encoder_base.probe_output_file", return_value=(True, "OK")),
+    ):
+        stereo_enc.encode()
+
+    assert len(seen_cmds) == 2
+    assert "-af" not in seen_cmds[0]
+    assert "-af" in seen_cmds[1]
+    assert seen_cmds[1][seen_cmds[1].index("-af") + 1] == "pan=stereo|c0=c0|c1=c1"
+    assert stereo_enc.encoded_file.is_file()
+
+    mono_media = _make_fake_media(
+        tmp_path,
+        filename="book_mono.m4b",
+        audio_streams=[{"index": 0, "codec_name": "aac", "channels": 1, "sample_rate": "22050"}],
+    )
+    mono_enc = AudioEncoder(mono_media, target_bit_rate=50_000, args=args, project_dir=tmp_path)  # type: ignore[arg-type]
+    mono_cmd = mono_enc._build_command(mono_enc._staging_path_for(mono_enc.encoded_file), pin_channel_layout=True)
+    assert mono_cmd[mono_cmd.index("-af") + 1] == "pan=mono|c0=c0"
+
+    multi_media = _make_fake_media(
+        tmp_path,
+        filename="book_multi.m4b",
+        audio_streams=[
+            {"index": 0, "codec_name": "aac", "channels": 1, "sample_rate": "22050"},
+            {"index": 1, "codec_name": "aac", "channels": 2, "sample_rate": "44100"},
+        ],
+    )
+    multi_enc = AudioEncoder(multi_media, target_bit_rate=50_000, args=args, project_dir=tmp_path)  # type: ignore[arg-type]
+    multi_cmd = multi_enc._build_command(multi_enc._staging_path_for(multi_enc.encoded_file), pin_channel_layout=True)
+    assert multi_cmd[multi_cmd.index("-filter:a:0") + 1] == "pan=mono|c0=c0"
+    assert multi_cmd[multi_cmd.index("-filter:a:1") + 1] == "pan=stereo|c0=c0|c1=c1"
+
+
+def test_audio_encoder_does_not_retry_unrelated_errors(tmp_path: Path) -> None:
+    args = SimpleNamespace(move_raw_file=False, keep_mtime=False)
+    media = _make_fake_media(
+        tmp_path,
+        filename="book_other_err.m4b",
+        audio_streams=[{"index": 0, "codec_name": "aac", "channels": 2, "sample_rate": "22050"}],
+    )
+    enc = AudioEncoder(media, target_bit_rate=50_000, args=args, project_dir=tmp_path)  # type: ignore[arg-type]
+
+    calls = 0
+
+    def fake_run(cmd_list, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(
+            args=cmd_list,
+            returncode=1,
+            stdout="",
+            stderr="Permission denied",
+        )
+
+    with patch("src.services.audio_encoder.run_cmd", side_effect=fake_run):
+        try:
+            enc.encode()
+            raise AssertionError("Expected EncodingException")
+        except Exception as exc:
+            assert exc.__class__.__name__ == "EncodingException"
+
+    assert calls == 1
+
+
+def test_cleanup_empty_error_dirs_preserves_error_logs(tmp_path: Path) -> None:
+    from src.services.file_processing_service import cleanup_empty_error_dirs
+
+    log_dir = tmp_path / "encode_error" / "ffmpeg_rc_4294967274" / "sub"
+    log_dir.mkdir(parents=True)
+    log_file = log_dir / "error.txt"
+    log_file.write_text("details", encoding="utf-8")
+
+    empty_dir = tmp_path / "encode_error" / "empty_bucket" / "nested"
+    empty_dir.mkdir(parents=True)
+
+    cleanup_empty_error_dirs(tmp_path)
+
+    assert log_file.is_file()
+    assert not (tmp_path / "encode_error" / "empty_bucket").exists()
+
+
+def test_failed_action_logs_tail_and_writes_full_stderr(tmp_path: Path) -> None:
+    args = SimpleNamespace(move_raw_file=False, keep_mtime=False)
+    media = _make_fake_media(
+        tmp_path,
+        filename="book_long_err.m4b",
+        audio_streams=[{"index": 0, "codec_name": "aac", "channels": 2, "sample_rate": "22050"}],
+    )
+    enc = AudioEncoder(media, target_bit_rate=50_000, args=args, project_dir=tmp_path)  # type: ignore[arg-type]
+    stderr_lines = ["ffmpeg version 2026-03-15"] + [f"noise line {i}" for i in range(100)] + ["FATAL: root cause here"]
+    full_stderr = "\n".join(stderr_lines)
+
+    logged_messages: list[str] = []
+    with patch("src.services.encoder_base.logger.error", side_effect=lambda msg, *_a, **_kw: logged_messages.append(msg)):
+        enc.failed_action("", full_stderr, 4294967274, is_retryable_error=True)
+
+    error_txt = tmp_path / "encode_error" / "ffmpeg_rc_4294967274" / "error.txt"
+    assert error_txt.is_file()
+    saved = error_txt.read_text(encoding="utf-8")
+    assert "noise line 0" in saved
+    assert "FATAL: root cause here" in saved
+    assert any("FATAL: root cause here" in m for m in logged_messages)
+    assert any("truncated" in m for m in logged_messages)
+
+
+def test_video_encoder_marks_unrecoverable_input_permanent_and_moves_file(tmp_path: Path) -> None:
+    import pytest
+
+    from src.config.common import JobStatus
+    from src.domain.exceptions import EncodingException
+
+    media = _make_fake_media(tmp_path, filename="broken.mp4", size=1000)
+    args = SimpleNamespace(
+        manual_mode=True,
+        move_raw_file=False,
+        keep_mtime=False,
+        profile="default",
+        preset=None,
+        lp=None,
+        vmaf=None,
+        xpsnr=False,
+    )
+    enc = VideoEncoder(media, args=args, project_dir=tmp_path)  # type: ignore[arg-type]
+    enc.pre_encoder.output_video_streams = media.video_streams
+    enc.pre_encoder.output_audio_streams = media.audio_streams
+    enc.encoder_codec_name = "libsvtav1"
+    enc.crf = 26.0
+    enc.encoded_file = enc.encoded_dir / "broken.mp4"
+
+    call_count = 0
+
+    def fake_run_cmd(cmd_list, **_kwargs):
+        nonlocal call_count
+        call_count += 1
+        stderr = (
+            "[vf#0:0] Cannot determine format of input 0:0 after EOF\n"
+            "[vf#0:0] Task finished with error code: -1094995529 (Invalid data found when processing input)\n"
+        )
+        return subprocess.CompletedProcess(args=cmd_list, returncode=3199971767, stdout="", stderr=stderr)
+
+    with patch("src.services.video_encoder.run_cmd", side_effect=fake_run_cmd):
+        with pytest.raises(EncodingException):
+            enc._ffmpeg_encode_video()
+
+    assert call_count == 1
+    assert enc.encode_info.status == JobStatus.ERROR_PERMANENT
+    moved = tmp_path / "encode_error" / "ffmpeg_permanent_error" / "broken.mp4"
+    assert moved.is_file()
+    assert not media.path.exists()
+    error_txt = tmp_path / "encode_error" / "ffmpeg_rc_3199971767" / "error.txt"
+    assert error_txt.is_file()

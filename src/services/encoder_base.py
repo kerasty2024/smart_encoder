@@ -280,22 +280,37 @@ class Encoder:
     ) -> None:
         self.no_error = False
         short_msg = f"ffmpeg failed (rc={return_code})"
-        logger.error(
-            f"{short_msg} for {self.original_media_file.path} "
-            f"(encoder={self.encoder_codec_name}):\n{res_stderr}"
-        )
 
         error_file_dir = (
             self.error_dir_base / f"ffmpeg_rc_{return_code}" / self.original_media_file.relative_dir
         )
+        error_log = ErrorLog(error_file_dir)
         cmd_str = format_cmd_for_log(self.encode_cmd_list) if self.encode_cmd_list else "N/A"
-        ErrorLog(error_file_dir).write(
+        error_log.write(
             f"Failed command: {cmd_str}",
             f"Original file: {self.original_media_file.path}",
             f"MD5: {self.original_media_file.md5}",
             f"Streams: video={len(self.original_media_file.video_streams)}, audio={len(self.original_media_file.audio_streams)}",
             f"Stdout: {res_stdout}",
             f"Stderr: {res_stderr}",
+        )
+
+        # Keep full stderr in error.txt, but show the tail in console logs so root errors stay visible.
+        stderr_lines = res_stderr.splitlines()
+        max_log_lines = 40
+        max_log_chars = 4000
+        if len(stderr_lines) > max_log_lines or len(res_stderr) > max_log_chars:
+            stderr_preview = "\n".join(stderr_lines[-max_log_lines:])[-max_log_chars:]
+            stderr_summary = (
+                f"... (truncated; full output saved to {error_log.log_file_path})\n"
+                f"{stderr_preview}"
+            )
+        else:
+            stderr_summary = res_stderr
+
+        logger.error(
+            f"{short_msg} for {self.original_media_file.path} "
+            f"(encoder={self.encoder_codec_name}):\n{stderr_summary}"
         )
 
         if is_retryable_error and self.encode_info.retry_count < MAX_ENCODE_RETRIES:
