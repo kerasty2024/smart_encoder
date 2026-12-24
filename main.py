@@ -12,6 +12,7 @@ from src.pipeline.video_pipeline import (
     PhoneEncodingPipeline,
     StandardVideoPipeline,
 )
+from src.utils.ffmpeg_utils import set_subprocess_priority
 from src.utils.module_updater import Modules
 
 logger.remove()
@@ -25,6 +26,9 @@ def main(argv: list[str] | None = None) -> None:
     logger.remove()
     logger.add(sys.stderr, level=args.log_level, format=LOGGER_FORMAT)
     logger.debug(f"Parsed arguments: {args}")
+
+    set_subprocess_priority(args.priority)
+    logger.info(f"Encoding subprocess priority: {args.priority}")
 
     is_phone = bool(args.iphone_specific_task or args.debug_iphone_mode)
     needs_ab_av1 = not (is_phone or args.audio_only or args.manual_mode)

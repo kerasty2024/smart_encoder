@@ -36,8 +36,12 @@ def test_cli_parses_new_flags(tmp_path: Path) -> None:
     assert args.lp == 2
     assert args.vmaf == 94
     assert args.xpsnr is True
+    assert args.priority == "idle"
     assert args.temp_work_dir == scratch.resolve()
     assert scratch.is_dir()
+
+    override_args = get_args(["--priority", "below_normal"])
+    assert override_args.priority == "below_normal"
 
 
 def test_pipeline_resolves_output_under_target_dir_and_is_picklable(tmp_path: Path) -> None:
@@ -87,3 +91,20 @@ def test_success_log_combines_atomically(tmp_path: Path) -> None:
     entries = yaml.safe_load(combined.read_text(encoding="utf-8"))
     assert [e["input_file"] for e in entries] == ["a.mkv", "b.mkv"]
     assert [e["index"] for e in entries] == [1, 2]
+
+
+def test_standard_pipeline_handles_probe_failure_without_reraise(tmp_path: Path) -> None:
+    target = tmp_path / "media_root"
+    target.mkdir()
+    corrupt = target / "corrupt.mp4"
+    corrupt.write_bytes(b"not a valid mp4")
+
+    args = get_args(["--profile", "live", "--target-dir", str(target)])
+    pipeline = StandardVideoPipeline(target, args)
+
+    with patch("src.domain.media.ffprobe_json", side_effect=RuntimeError("moov atom not found")):
+        pipeline.process_single_file(corrupt)
+
+    moved = target / "encode_error" / "load_failed" / "corrupt.mp4"
+    assert not corrupt.exists()
+    assert moved.is_file()

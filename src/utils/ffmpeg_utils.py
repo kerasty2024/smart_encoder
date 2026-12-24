@@ -1,18 +1,21 @@
 """FFmpeg/ffprobe wrappers, `ab-av1` v0.12 helpers, and cached Whisper language detection."""
 
 import json
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
+from ..config.common import ProcessPriority
 from ..config.video import EncodingProfile
 from ..domain.exceptions import CRFSearchFailedException
 from ..services.logging_service import ErrorLog
@@ -20,6 +23,58 @@ from .io_utils import append_text_locked, format_cmd_for_log, safe_int
 from .module_updater import Modules
 
 _RESOLVED_TOOL_NAMES = frozenset({"ffmpeg", "ffprobe", "ab-av1"})
+
+_WINDOWS_PRIORITY_FLAGS: dict[ProcessPriority, str] = {
+    ProcessPriority.IDLE: "IDLE_PRIORITY_CLASS",
+    ProcessPriority.BELOW_NORMAL: "BELOW_NORMAL_PRIORITY_CLASS",
+    ProcessPriority.NORMAL: "NORMAL_PRIORITY_CLASS",
+    ProcessPriority.ABOVE_NORMAL: "ABOVE_NORMAL_PRIORITY_CLASS",
+    ProcessPriority.HIGH: "HIGH_PRIORITY_CLASS",
+}
+
+_POSIX_NICE_VALUES: dict[ProcessPriority, int] = {
+    ProcessPriority.IDLE: 19,
+    ProcessPriority.BELOW_NORMAL: 10,
+    ProcessPriority.NORMAL: 0,
+    ProcessPriority.ABOVE_NORMAL: -5,
+    ProcessPriority.HIGH: -10,
+}
+
+_subprocess_priority: ProcessPriority = ProcessPriority.IDLE
+
+
+def set_subprocess_priority(priority: ProcessPriority | str) -> ProcessPriority:
+    """Set the OS scheduling priority applied to subprocesses launched by `run_cmd`."""
+    global _subprocess_priority
+    _subprocess_priority = (
+        priority
+        if isinstance(priority, ProcessPriority)
+        else ProcessPriority(str(priority).strip().lower())
+    )
+    return _subprocess_priority
+
+
+def get_subprocess_priority() -> ProcessPriority:
+    """Return the currently configured subprocess scheduling priority."""
+    return _subprocess_priority
+
+
+def _build_priority_popen_kwargs(priority: ProcessPriority) -> dict[str, Any]:
+    """Return platform-specific `subprocess.Popen` kwargs for the given priority."""
+    if sys.platform == "win32":
+        flag_name = _WINDOWS_PRIORITY_FLAGS[priority]
+        flag = getattr(subprocess, flag_name, 0)
+        return {"creationflags": flag} if flag else {}
+
+    nice_value = _POSIX_NICE_VALUES[priority]
+    if nice_value == 0:
+        return {}
+
+    def _apply_nice() -> None:
+        with suppress(OSError):
+            os.nice(nice_value)
+
+    return {"preexec_fn": _apply_nice}
 
 
 def _normalize_cmd(cmd_parts: list[str] | tuple[str, ...]) -> list[str]:
@@ -39,12 +94,24 @@ def run_cmd(
     show_cmd: bool = False,
     cmd_log_file_path: Path | None = None,
     timeout: float | None = None,
+    priority: ProcessPriority | str | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
-    """Execute an external command safely and terminate it cleanly on Ctrl+C."""
+    """Execute an external command safely with configurable priority and clean Ctrl+C exit."""
     cmd_list = _normalize_cmd(cmd_parts)
     if not cmd_list:
         logger.error("run_cmd received an empty command list.")
         return None
+
+    effective_priority = (
+        _subprocess_priority
+        if priority is None
+        else (
+            priority
+            if isinstance(priority, ProcessPriority)
+            else ProcessPriority(str(priority).strip().lower())
+        )
+    )
+    priority_kwargs = _build_priority_popen_kwargs(effective_priority)
 
     display_cmd_str = format_cmd_for_log(cmd_list)
     if show_cmd:
@@ -66,6 +133,7 @@ def run_cmd(
             encoding="utf-8",
             errors="replace",
             shell=False,
+            **priority_kwargs,
         )
         stdout, stderr = proc.communicate(timeout=timeout)
         result = subprocess.CompletedProcess(

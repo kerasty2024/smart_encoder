@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from src.config.common import ProcessPriority
 from src.config.video import EncodingProfile
 from src.domain.exceptions import CRFSearchFailedException
 from src.utils import ffmpeg_utils
@@ -14,8 +15,11 @@ from src.utils.ffmpeg_utils import (
     AbAv1Capabilities,
     build_ab_av1_crf_search_cmd,
     build_svtav1_params,
+    get_subprocess_priority,
     parse_ab_av1_output,
     probe_output_file,
+    run_cmd,
+    set_subprocess_priority,
 )
 from src.utils.module_updater import Modules
 
@@ -150,3 +154,36 @@ def test_ffprobe_json_parses_subprocess_stdout(tmp_path: Path) -> None:
     )
     with patch.object(ffmpeg_utils, "run_cmd", return_value=completed):
         assert ffmpeg_utils.ffprobe_json(sample) == payload
+
+
+def test_run_cmd_applies_windows_priority_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = get_subprocess_priority()
+    captured: dict[str, object] = {}
+
+    class DummyProc:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("ok", "")
+
+    def fake_popen(cmd, **kwargs):
+        captured.update(kwargs)
+        return DummyProc()
+
+    try:
+        set_subprocess_priority(ProcessPriority.IDLE)
+        monkeypatch.setattr(ffmpeg_utils.sys, "platform", "win32")
+        monkeypatch.setattr(ffmpeg_utils.subprocess, "IDLE_PRIORITY_CLASS", 0x40, raising=False)
+        monkeypatch.setattr(
+            ffmpeg_utils.subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x4000, raising=False
+        )
+        monkeypatch.setattr(ffmpeg_utils.subprocess, "Popen", fake_popen)
+
+        run_cmd(["echo", "hi"])
+        assert captured.get("creationflags") == 0x40
+
+        captured.clear()
+        run_cmd(["echo", "hi"], priority=ProcessPriority.BELOW_NORMAL)
+        assert captured.get("creationflags") == 0x4000
+    finally:
+        set_subprocess_priority(original)

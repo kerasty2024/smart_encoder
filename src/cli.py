@@ -5,6 +5,7 @@ from pathlib import Path
 
 from loguru import logger
 
+from .config.common import DEFAULT_PROCESS_PRIORITY, ProcessPriority
 from .config.video import load_profiles
 
 
@@ -106,6 +107,16 @@ def get_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--xpsnr",
         action="store_true",
         help="Use ab-av1 `--min-xpsnr` instead of `--min-vmaf` when supported.",
+    )
+    parser.add_argument(
+        "--priority",
+        type=str,
+        default=DEFAULT_PROCESS_PRIORITY.value,
+        choices=[p.value for p in ProcessPriority],
+        help=(
+            "OS process priority for encoding subprocesses "
+            f"(default: {DEFAULT_PROCESS_PRIORITY.value})."
+        ),
     )
 
     args = parser.parse_args(argv)

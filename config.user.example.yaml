@@ -11,6 +11,11 @@ paths:
   # Directory where updated tool binaries are dropped for automatic copy on startup.
   module_update_dir: ""
 
+encoding:
+  # Default OS process priority for encoding subprocesses (ffmpeg / ab-av1).
+  # Choices: idle, below_normal, normal, above_normal, high
+  priority: "idle"
+
 # Optional profile overrides (merged onto profiles.yaml).
 # profiles:
 #   anime:

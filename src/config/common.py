@@ -27,14 +27,48 @@ def load_user_config(config_path: Path = USER_CONFIG_PATH) -> dict[str, Any]:
         return {}
 
 
+class ProcessPriority(StrEnum):
+    """OS scheduling priority for encoding subprocesses."""
+
+    IDLE = "idle"
+    BELOW_NORMAL = "below_normal"
+    NORMAL = "normal"
+    ABOVE_NORMAL = "above_normal"
+    HIGH = "high"
+
+
+def parse_process_priority(
+    value: Any,
+    default: ProcessPriority = ProcessPriority.IDLE,
+) -> ProcessPriority:
+    """Parse a priority string into `ProcessPriority`, falling back on invalid values."""
+    if isinstance(value, ProcessPriority):
+        return value
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        return ProcessPriority(str(value).strip().lower())
+    except ValueError:
+        valid = ", ".join(p.value for p in ProcessPriority)
+        logger.warning(
+            f"Invalid process priority '{value}'. Expected one of: {valid}. Using '{default.value}'."
+        )
+        return default
+
+
 USER_CONFIG: dict[str, Any] = load_user_config()
 _paths_config: dict[str, Any] = USER_CONFIG.get("paths") or {}
+_encoding_config: dict[str, Any] = USER_CONFIG.get("encoding") or {}
 
 MODULE_PATH: Path | None = (
     Path(_paths_config["ffmpeg_dir"]) if _paths_config.get("ffmpeg_dir") else None
 )
 MODULE_UPDATE_PATH: Path | None = (
     Path(_paths_config["module_update_dir"]) if _paths_config.get("module_update_dir") else None
+)
+DEFAULT_PROCESS_PRIORITY: ProcessPriority = parse_process_priority(
+    _encoding_config.get("priority"),
+    default=ProcessPriority.IDLE,
 )
 
 # --- Logging Configuration ---

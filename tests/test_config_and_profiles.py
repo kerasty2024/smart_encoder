@@ -4,7 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from src.config.common import ERROR_DIR_NAME, LANGUAGE_WORDS, get_error_dirs
+from src.config.common import (
+    ERROR_DIR_NAME,
+    LANGUAGE_WORDS,
+    ProcessPriority,
+    get_error_dirs,
+    parse_process_priority,
+)
 from src.config.video import get_profile, load_profiles
 from src.domain.exceptions import (
     BitRateTooLowException,
@@ -62,3 +68,11 @@ def test_load_profiles_merges_user_overrides() -> None:
 def test_get_profile_raises_for_unknown() -> None:
     with pytest.raises(KeyError, match="Unknown profile"):
         get_profile("nonexistent_profile", user_config={})
+
+
+def test_parse_process_priority() -> None:
+    assert parse_process_priority(None) == ProcessPriority.IDLE
+    assert parse_process_priority("") == ProcessPriority.IDLE
+    assert parse_process_priority("BELOW_NORMAL") == ProcessPriority.BELOW_NORMAL
+    assert parse_process_priority(ProcessPriority.HIGH) == ProcessPriority.HIGH
+    assert parse_process_priority("invalid_value") == ProcessPriority.IDLE

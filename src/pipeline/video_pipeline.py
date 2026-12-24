@@ -15,7 +15,7 @@ from ..config.audio import (
     AUDIO_ENCODED_RAW_DIR_NAME,
     AUDIO_ENCODED_ROOT_DIR_NAME,
 )
-from ..config.common import MAX_ENCODE_RETRIES, JobStatus, get_error_dirs
+from ..config.common import MAX_ENCODE_RETRIES, JobStatus, ProcessPriority, get_error_dirs
 from ..config.video import (
     COMPLETED_RAW_DIR_NAME,
     OUTPUT_DIR_IPHONE_NAME,
@@ -39,12 +39,13 @@ from ..services.file_processing_service import (
     cleanup_empty_error_dirs,
 )
 from ..services.logging_service import SuccessLog
-from ..utils.ffmpeg_utils import set_whisper_shared_lock
+from ..utils.ffmpeg_utils import set_subprocess_priority, set_whisper_shared_lock
 
 
-def _init_worker(whisper_lock: Any) -> None:
-    """Install the shared cross-process lock inside spawned worker processes."""
+def _init_worker(whisper_lock: Any, priority: str = ProcessPriority.IDLE.value) -> None:
+    """Install the shared cross-process lock and subprocess priority inside workers."""
     set_whisper_shared_lock(whisper_lock)
+    set_subprocess_priority(priority)
 
 
 class BaseEncodeStarter:
@@ -84,8 +85,11 @@ class BaseEncodeStarter:
             return
 
         max_workers = max(1, int(getattr(self.args, "processes", 1)))
+        priority = str(getattr(self.args, "priority", ProcessPriority.IDLE.value))
+        set_subprocess_priority(priority)
         logger.info(
-            f"[{self.__class__.__name__}] Processing {len(files_to_process)} file(s) with {max_workers} worker(s)."
+            f"[{self.__class__.__name__}] Processing {len(files_to_process)} file(s) "
+            f"with {max_workers} worker(s) (priority={priority})."
         )
 
         if max_workers == 1:
@@ -105,7 +109,7 @@ class BaseEncodeStarter:
             executor = concurrent.futures.ProcessPoolExecutor(
                 max_workers=max_workers,
                 initializer=_init_worker,
-                initargs=(whisper_lock,),
+                initargs=(whisper_lock, priority),
             )
             try:
                 futures = {
@@ -211,8 +215,8 @@ class PhoneEncodingPipeline(BaseEncodeStarter):
             )
             encoder_instance.start()
         except (NoDurationFoundException, MediaFileException) as media_err:
-            logger.error(f"PhonePipeline MediaFile error for {path.name}: {media_err}")
-            raise
+            logger.warning(f"PhonePipeline skipped unreadable media file {path.name}: {media_err}")
+            return
         except Exception as exc:
             logger.error(
                 f"PhonePipeline unhandled error for {path.name}: {exc}\n"
@@ -279,7 +283,7 @@ class StandardVideoPipeline(BaseEncodeStarter):
             )
             video_encoder.start()
         except (NoDurationFoundException, MediaFileException) as media_err:
-            logger.error(f"StandardPipeline MediaFile error for {file_path.name}: {media_err}")
+            logger.warning(f"StandardPipeline skipped unreadable media file {file_path.name}: {media_err}")
             if media_file and media_file.md5 and media_file.md5 != "error":
                 cache_dir = self.encoded_dir / media_file.relative_dir / ".encode_info_cache"
                 job_info = EncodeInfo(media_file.md5, storage_dir=cache_dir)
@@ -301,7 +305,7 @@ class StandardVideoPipeline(BaseEncodeStarter):
                         shutil.move(str(media_file.path), str(target_path))
                     except OSError as move_err:
                         logger.error(f"Could not move {media_file.filename} to {target_path}: {move_err}")
-            raise
+            return
         except Exception as exc:
             logger.error(
                 f"StandardPipeline unhandled error for {file_path.name}: {exc}\n"
